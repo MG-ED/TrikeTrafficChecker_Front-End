@@ -1,8 +1,15 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import "./AdminDashboard.css";
-
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || "http://localhost:5000";
+import {
+  adminGetPlaces,
+  adminGetActiveTier,
+  adminSetActiveTier,
+  adminUpdatePlace,
+  adminDeletePlace,
+  adminAddPlace,
+  adminVerifyGoogleToken,
+} from "../../api/api";
 
 // ── NEW: tier keys now match fares.tiers keys in MongoDB ─────────────────────
 // "50-59" | "60-69" | "70-79" | "80-89" | "90-99"
@@ -26,7 +33,9 @@ export default function AdminDashboard() {
   const navigate = useNavigate();
 
   // ── auth ──────────────────────────────────────────────────────────────────
-  const [isLoggedIn,  setIsLoggedIn]  = useState(false);
+  const [isLoggedIn,  setIsLoggedIn]  = useState(() => {
+    return sessionStorage.getItem("adminLoggedIn") === "true";
+  });
 
   // ── ui state ──────────────────────────────────────────────────────────────
   const [activeTab,   setActiveTab]   = useState("places");
@@ -39,8 +48,8 @@ export default function AdminDashboard() {
   const [tierSaving,  setTierSaving]  = useState(false);
 
   // ── gmail state ───────────────────────────────────────────────────────────
-  const [gmailToken,    setGmailToken]    = useState(null);
-  const [gmailUser,     setGmailUser]     = useState("");
+  const [gmailToken,    setGmailToken]    = useState(() => sessionStorage.getItem("adminGmailToken") || null);
+  const [gmailUser,     setGmailUser]     = useState(() => sessionStorage.getItem("adminGmailUser") || "");
   const [gmailError,    setGmailError]    = useState("");
   const [emailTo,       setEmailTo]       = useState("");
   const [emailSubject,  setEmailSubject]  = useState("");
@@ -72,9 +81,8 @@ export default function AdminDashboard() {
   const fetchPlaces = async () => {
     setLoading(true);
     try {
-      const res  = await fetch(`${BACKEND_URL}/api/admin/places`);
-      const data = await res.json();
-      if (data.status === "success") setPlaces(data.places);
+      const places = await adminGetPlaces();
+      setPlaces(places);
     } catch {
       setMessage("❌ Error loading places");
     } finally {
@@ -85,11 +93,8 @@ export default function AdminDashboard() {
   // ── fetch active tier from MongoDB ────────────────────────────────────────
   const fetchActiveTier = async () => {
     try {
-      const res  = await fetch(`${BACKEND_URL}/api/admin/settings/active-tier`);
-      const data = await res.json();
-      if (data.status === "success" && data.activeTier) {
-        setActiveTier(data.activeTier);
-      }
+      const tier = await adminGetActiveTier();
+      setActiveTier(tier);
     } catch {
       // silently keep default
     }
@@ -107,19 +112,10 @@ export default function AdminDashboard() {
     setTierSaving(true);
     setMessage("");
     try {
-      const res  = await fetch(`${BACKEND_URL}/api/admin/settings/active-tier`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ activeTier: tierKey }),
-      });
-      const data = await res.json();
-      if (data.status === "success") {
-        setActiveTier(tierKey);
-        const found = TIER_BUTTONS.find((t) => t.key === tierKey);
-        setMessage(`✅ Active fare tier set to "${found?.label}" and saved to database.`);
-      } else {
-        setMessage(`❌ Failed to save tier: ${data.message}`);
-      }
+      await adminSetActiveTier(tierKey);
+      setActiveTier(tierKey);
+      const found = TIER_BUTTONS.find((t) => t.key === tierKey);
+      setMessage(`✅ Active fare tier set to "${found?.label}" and saved to database.`);
     } catch {
       setMessage("❌ Could not connect to server to save tier.");
     } finally {
@@ -140,13 +136,21 @@ export default function AdminDashboard() {
     });
     setEditEmergency(place.fares?.emergency_provisional_php ?? "");
     setEditDist(place.distance ?? "");
-    setEditLat(Array.isArray(place.coords) && place.coords.length >= 2 ? place.coords[1] : "");
-    setEditLng(Array.isArray(place.coords) && place.coords.length >= 2 ? place.coords[0] : "");
+
+    // ── Handle both coord formats ──────────────────────────────────────────
+    // Old format: coords = [lng, lat]
+    // New format: coords = { type: "Point", coordinates: [lng, lat] }
+    const rawCoords = Array.isArray(place.coords)
+      ? place.coords
+      : place.coords?.coordinates ?? null;
+
+    setEditLat(rawCoords && rawCoords.length >= 2 ? rawCoords[1] : "");
+    setEditLng(rawCoords && rawCoords.length >= 2 ? rawCoords[0] : "");
     setMessage("");
   };
 
   // ── save fares ────────────────────────────────────────────────────────────
-  // Sends fares.tiers + fares.emergency_provisional_php to backend
+  // Sends fares.tiers + fares.emergency_provisional_php + coords to backend
   const handleSave = async () => {
     setLoading(true);
     try {
@@ -157,30 +161,34 @@ export default function AdminDashboard() {
       });
 
       const updatedFares = {
-        ...editPlace.fares,                     // keep route / route_label / distance_km
+        ...editPlace.fares,
         emergency_provisional_php: editEmergency === "" ? null : parseFloat(editEmergency),
         tiers,
       };
 
-      const res  = await fetch(`${BACKEND_URL}/api/admin/places/${editPlace._id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            fares: updatedFares,
-            distance: editDist || null,
-            coords: (editLat !== "" && editLng !== "" && !isNaN(parseFloat(editLat)) && !isNaN(parseFloat(editLng))) ? [parseFloat(editLng), parseFloat(editLat)] : (editPlace.coords || undefined),
-          }),
-      });
-      const data = await res.json();
-      if (data.status === "success") {
-        setPlaces((prev) => prev.map((p) => p._id === editPlace._id ? data.place : p));
-        setEditPlace(null);
-        setMessage(`✅ "${data.place.name}" updated successfully!`);
-      } else {
-        setMessage(`❌ ${data.message}`);
+      let coordsToSend = null;
+      const latVal = parseFloat(editLat);
+      const lngVal = parseFloat(editLng);
+      if (editLat !== "" && editLng !== "" && !isNaN(latVal) && !isNaN(lngVal)) {
+        coordsToSend = [lngVal, latVal];
+      } else if (editLat === "" && editLng === "") {
+        if (Array.isArray(editPlace.coords) && editPlace.coords.length >= 2) {
+          coordsToSend = editPlace.coords;
+        } else if (editPlace.coords?.coordinates?.length >= 2) {
+          coordsToSend = editPlace.coords.coordinates;
+        }
       }
-    } catch {
-      setMessage("❌ Error saving place");
+
+      const updatedPlace = await adminUpdatePlace(editPlace._id, {
+        fares:    updatedFares,
+        distance: editDist || null,
+        coords:   coordsToSend,
+      });
+      setPlaces((prev) => prev.map((p) => p._id === editPlace._id ? updatedPlace : p));
+      setEditPlace(null);
+      setMessage(`✅ "${updatedPlace.name}" updated successfully!`);
+    } catch (err) {
+      setMessage(`❌ ${err.message}`);
     } finally {
       setLoading(false);
     }
@@ -191,16 +199,11 @@ export default function AdminDashboard() {
     if (!confirm(`Delete "${place.name}"?`)) return;
     setLoading(true);
     try {
-      const res  = await fetch(`${BACKEND_URL}/api/admin/places/${place._id}`, { method: "DELETE" });
-      const data = await res.json();
-      if (data.status === "success") {
-        setPlaces((prev) => prev.filter((p) => p._id !== place._id));
-        setMessage(`✅ "${place.name}" deleted.`);
-      } else {
-        setMessage(`❌ ${data.message}`);
-      }
-    } catch {
-      setMessage("❌ Error deleting place");
+      await adminDeletePlace(place._id);
+      setPlaces((prev) => prev.filter((p) => p._id !== place._id));
+      setMessage(`✅ "${place.name}" deleted.`);
+    } catch (err) {
+      setMessage(`❌ ${err.message}`);
     } finally {
       setLoading(false);
     }
@@ -219,11 +222,19 @@ export default function AdminDashboard() {
         const val = newPlace.tiers[key];
         tiers[key] = val === "" || val === null ? null : parseFloat(val);
       });
-      const payload = {
-        name: newPlace.name.trim(),
+
+      let coordsToSend = null;
+      const latVal = parseFloat(newPlace.lat);
+      const lngVal = parseFloat(newPlace.lng);
+      if (newPlace.lat !== "" && newPlace.lng !== "" && !isNaN(latVal) && !isNaN(lngVal)) {
+        coordsToSend = [lngVal, latVal];
+      }
+
+      const createdPlace = await adminAddPlace({
+        name:     newPlace.name.trim(),
         category: newPlace.category,
         distance: newPlace.distance || null,
-        coords: (newPlace.lat !== "" && newPlace.lng !== "" && !isNaN(parseFloat(newPlace.lat)) && !isNaN(parseFloat(newPlace.lng))) ? [parseFloat(newPlace.lng), parseFloat(newPlace.lat)] : undefined,
+        coords:   coordsToSend,
         fares: {
           route:       newPlace.route       || null,
           route_label: newPlace.route_label || null,
@@ -231,29 +242,19 @@ export default function AdminDashboard() {
           emergency_provisional_php: newPlace.emergency === "" ? null : parseFloat(newPlace.emergency),
           tiers,
         },
-      };
-      const res  = await fetch(`${BACKEND_URL}/api/admin/places`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (data.status === "success") {
-        setPlaces((prev) => [...prev, data.place]);
-        setShowAddModal(false);
-        setNewPlace({
-          name: "", category: "landmark", distance: "",
-    lat: "", lng: "",
-          route: "", route_label: "", distance_km: "",
-          emergency: "",
-          tiers: { "50-59": "", "60-69": "", "70-79": "", "80-89": "", "90-99": "" },
-        });
-        setMessage(`✅ "${data.place.name}" added successfully!`);
-      } else {
-        setMessage(`❌ ${data.message}`);
-      }
-    } catch {
-      setMessage("❌ Error adding place. Check your backend.");
+      setPlaces((prev) => [...prev, createdPlace]);
+      setShowAddModal(false);
+      setNewPlace({
+        name: "", category: "landmark", distance: "",
+        lat: "", lng: "",
+        route: "", route_label: "", distance_km: "",
+        emergency: "",
+        tiers: { "50-59": "", "60-69": "", "70-79": "", "80-89": "", "90-99": "" },
+      });
+      setMessage(`✅ "${createdPlace.name}" added successfully!`);
+    } catch (err) {
+      setMessage(`❌ ${err.message}`);
     } finally {
       setLoading(false);
     }
@@ -261,6 +262,9 @@ export default function AdminDashboard() {
 
   const handleLogout = () => {
     setIsLoggedIn(false);
+    sessionStorage.removeItem("adminLoggedIn");
+    sessionStorage.removeItem("adminJwt");
+    sessionStorage.removeItem("adminGmailUser");
     disconnectGmail();
     navigate("/");
   };
@@ -268,7 +272,8 @@ export default function AdminDashboard() {
   // ── connect Gmail via OAuth ───────────────────────────────────────────────
   const connectGmail = () => {
     const clientId    = import.meta.env.VITE_GOOGLE_CLIENT_ID;
-    const redirectUri = "https://triketariffchecker0.vercel.app/admin";
+    // Use environment variable for production, or dynamically build from current location
+    const redirectUri = import.meta.env.VITE_GOOGLE_REDIRECT_URI || `${window.location.origin}/admin`;
     const scope       = "https://www.googleapis.com/auth/gmail.send email profile";
     const authUrl     = `https://accounts.google.com/o/oauth2/v2/auth`
       + `?client_id=${encodeURIComponent(clientId)}`
@@ -283,44 +288,32 @@ export default function AdminDashboard() {
 useEffect(() => {
   const hash = window.location.hash.substring(1);
   const params = new URLSearchParams(hash);
-  const token = params.get("access_token");
+  const googleAccessToken = params.get("access_token");
 
-  if (!token) return;
+  if (!googleAccessToken) return;
 
+  // Remove token from URL immediately so it is not visible or replayable
   window.history.replaceState(null, "", window.location.pathname);
+  adminVerifyGoogleToken(googleAccessToken)
+    .then(({ token, email }) => {
+      // Store the backend-issued JWT — sent with every admin API call
+      sessionStorage.setItem("adminJwt", token);
+      sessionStorage.setItem("adminLoggedIn", "true");
+      sessionStorage.setItem("adminGmailUser", email);
 
-  fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-    .then((r) => r.json())
-    .then((data) => {
-      const email = (data.email || "").toLowerCase().trim();
-
-      // ✅ ADD ALL ADMINS HERE
-      const ALLOWED_ADMINS = [
-        "estrabelaedison8@gmail.com",
-        "marvinlarosa28@gmail.com"
-      ];
-
-      if (ALLOWED_ADMINS.includes(email)) {
-
-        setGmailToken(token);
-        setGmailUser(data.email);
-        setGmailError("");
-        setIsLoggedIn(true);
-
-      } else {
-
-        setGmailError(
-          `⛔ Access denied. "${data.email}" is not an authorized admin account.`
-        );
-
-        setGmailToken(null);
-        setGmailUser("");
-      }
+      setGmailToken(googleAccessToken); // kept only for Gmail send feature
+      setGmailUser(email);
+      setGmailError("");
+      setIsLoggedIn(true);
     })
-    .catch(() => {
-      setGmailError("❌ Could not verify Gmail account. Please try again.");
+    .catch((err) => {
+      // 403 = not in admins collection | 401 = Google token invalid/expired
+      setGmailError(err.message || "⛔ Access denied. Please try again.");
+      setGmailToken(null);
+      setGmailUser("");
+      sessionStorage.removeItem("adminJwt");
+      sessionStorage.removeItem("adminLoggedIn");
+      sessionStorage.removeItem("adminGmailUser");
     });
 
 }, []);
@@ -367,6 +360,8 @@ useEffect(() => {
     setGmailUser("");
     setGmailError("");
     setEmailTo(""); setEmailSubject(""); setEmailBody("");
+    sessionStorage.removeItem("adminGmailToken");
+    sessionStorage.removeItem("adminGmailUser");
   };
 
   const filtered = places.filter((p) => {
@@ -439,29 +434,6 @@ useEffect(() => {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <h1 className="admin-title">Admin Dashboard</h1>
         <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
-          <button
-            onClick={() => {
-              disconnectGmail();
-              setActiveTab("gmail");
-              setMessage("");
-              connectGmail();
-            }}
-            title={gmailUser ? `Connected: ${gmailUser} — Click to switch` : "No Gmail connected"}
-            style={{
-              padding: "5px 14px", borderRadius: 7,
-              border: "1px solid #4285F4",
-              background: gmailToken ? "#1a2a4a" : "#1f2937",
-              color: gmailToken ? "#93c5fd" : "#6b7280",
-              cursor: "pointer", fontSize: "0.78rem", fontWeight: 600,
-              display: "flex", alignItems: "center", gap: 6,
-              transition: "all 0.15s",
-            }}
-          >
-            <svg width="13" height="13" viewBox="0 0 48 48" style={{ flexShrink: 0 }}>
-              <path fill={gmailToken ? "#93c5fd" : "#6b7280"} d="M44.5 20H24v8.5h11.7C34.2 33.6 29.6 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3 0 5.8 1.1 7.9 2.9l6-6C34.4 6.1 29.5 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20c11 0 19.7-8 19.7-20 0-1.3-.1-2.7-.2-4z"/>
-            </svg>
-            {gmailToken ? `Switch Gmail (${gmailUser})` : "Switch Gmail Acc"}
-          </button>
           <button className="logout-btn" onClick={handleLogout}>Logout</button>
         </div>
       </div>
@@ -1041,7 +1013,18 @@ useEffect(() => {
                 </div>
               </div>
               <p style={{ color: "#6b7280", fontSize: "0.72rem", marginTop: 4 }}>
-                MongoDB stores as [longitude, latitude]. Current: {editPlace?.coords ? `[${editPlace.coords[0]}, ${editPlace.coords[1]}]` : "none"}
+                MongoDB stores as [longitude, latitude]. Current:{" "}
+                {(() => {
+                  const c = Array.isArray(editPlace?.coords)
+                    ? editPlace.coords
+                    : editPlace?.coords?.coordinates ?? null;
+                  return c ? `[${c[0]}, ${c[1]}]` : "none";
+                })()}
+                {editLat !== "" && editLng !== "" && !isNaN(parseFloat(editLat)) && !isNaN(parseFloat(editLng)) && (
+                  <span style={{ color: "#4ade80", marginLeft: 6 }}>
+                    → Will save: [{parseFloat(editLng)}, {parseFloat(editLat)}]
+                  </span>
+                )}
               </p>
             </div>
 
